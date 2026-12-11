@@ -33,6 +33,11 @@ function getFirebaseAdminApp() {
       throw new FirebaseAdminConfigurationError('Firebase service-account credentials could not be initialized.');
     }
   } else {
+    if (!projectId && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+      throw new FirebaseAdminConfigurationError(
+        'Set FIREBASE_PROJECT_ID or configure Google Application Default Credentials.'
+      );
+    }
     try {
       credential = applicationDefault();
     } catch {
