@@ -1,7 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'node:crypto';
-import { readPlaces, writePlaces } from './store.js';
+import { DatabaseConfigurationError, pingDatabase } from './database.js';
+import { createPlace, deletePlace, findPlace, readPlaces, updatePlace } from './store.js';
 import { FirebaseAdminConfigurationError, sendFirebaseNotification, verifyFirebaseIdToken } from './firebase-admin.js';
 import { registerPushToken, removePushToken } from './push-store.js';
 
@@ -11,6 +12,10 @@ app.use(express.json({ limit: '200kb' }));
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.ADMIN_API_KEY;
+
+if (!process.env.MONGODB_URI) {
+  console.warn('WARNING: MONGODB_URI is not set. MongoDB-backed API routes will return 503.');
+}
 
 if (!API_KEY) {
   console.warn('WARNING: ADMIN_API_KEY is not set. Set it in your environment ' +
@@ -40,6 +45,18 @@ async function requireFirebaseUser(req, res, next) {
     console.warn('Firebase ID token verification failed.');
     return res.status(401).json({ error: 'The Firebase ID token is invalid or expired.' });
   }
+}
+
+function sendDatabaseError(res, error, operation) {
+  if (error instanceof DatabaseConfigurationError) {
+    return res.status(503).json({ error: error.message });
+  }
+  if (error?.name === 'MongoParseError') {
+    console.error(`MongoDB ${operation} failed because the configured URI is invalid.`);
+    return res.status(503).json({ error: 'MONGODB_URI is invalid. Check the backend configuration.' });
+  }
+  console.error(`MongoDB ${operation} failed (${error?.name || 'Error'}${error?.code ? `, code ${error.code}` : ''}).`);
+  return res.status(503).json({ error: 'MongoDB is unavailable. Check the database connection and try again.' });
 }
 
 // Basic in-memory rate limit so one person can't hammer the write routes.
@@ -132,10 +149,23 @@ function getAssistantEndpoint() {
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
+app.get('/ready', async (req, res) => {
+  try {
+    await pingDatabase();
+    res.json({ ok: true, database: 'connected' });
+  } catch (error) {
+    return sendDatabaseError(res, error, 'readiness check');
+  }
+});
+
 // Public: anyone (the front end) can read the current list of places.
 app.get('/api/places', rateLimit(120, 60_000), async (req, res) => {
-  const places = await readPlaces();
-  res.json(places);
+  try {
+    const places = await readPlaces();
+    res.json(places);
+  } catch (error) {
+    return sendDatabaseError(res, error, 'place read');
+  }
 });
 
 // Admin: add a new place. Requires the API key.
@@ -143,7 +173,6 @@ app.post('/api/places', rateLimit(30, 60_000), requireApiKey, async (req, res) =
   if (!isValidPlace(req.body)) {
     return res.status(400).json({ error: 'A place needs name, category, and point: [lat, lng].' });
   }
-  const places = await readPlaces();
   const place = {
     id: crypto.randomUUID(),
     name: req.body.name.trim(),
@@ -154,32 +183,40 @@ app.post('/api/places', rateLimit(30, 60_000), requireApiKey, async (req, res) =
     alias: typeof req.body.alias === 'string' ? req.body.alias : '',
     source: typeof req.body.source === 'string' ? req.body.source : ''
   };
-  places.push(place);
-  await writePlaces(places);
-  res.status(201).json(place);
+  try {
+    await createPlace(place);
+    res.status(201).json(place);
+  } catch (error) {
+    return sendDatabaseError(res, error, 'place create');
+  }
 });
 
 // Admin: edit an existing place. Requires the API key.
 app.put('/api/places/:id', rateLimit(30, 60_000), requireApiKey, async (req, res) => {
-  const places = await readPlaces();
-  const index = places.findIndex(place => place.id === req.params.id);
-  if (index === -1) return res.status(404).json({ error: 'No place with that id.' });
-  const merged = { ...places[index], ...req.body, id: places[index].id };
-  if (!isValidPlace(merged)) {
-    return res.status(400).json({ error: 'A place needs name, category, and point: [lat, lng].' });
+  try {
+    const place = await findPlace(req.params.id);
+    if (!place) return res.status(404).json({ error: 'No place with that id.' });
+    const merged = { ...place, ...req.body, id: place.id };
+    if (!isValidPlace(merged)) {
+      return res.status(400).json({ error: 'A place needs name, category, and point: [lat, lng].' });
+    }
+    const updated = await updatePlace(req.params.id, merged);
+    if (!updated) return res.status(404).json({ error: 'No place with that id.' });
+    res.json(updated);
+  } catch (error) {
+    return sendDatabaseError(res, error, 'place update');
   }
-  places[index] = merged;
-  await writePlaces(places);
-  res.json(merged);
 });
 
 // Admin: remove a place. Requires the API key.
 app.delete('/api/places/:id', rateLimit(30, 60_000), requireApiKey, async (req, res) => {
-  const places = await readPlaces();
-  const next = places.filter(place => place.id !== req.params.id);
-  if (next.length === places.length) return res.status(404).json({ error: 'No place with that id.' });
-  await writePlaces(next);
-  res.status(204).end();
+  try {
+    const deleted = await deletePlace(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'No place with that id.' });
+    res.status(204).end();
+  } catch (error) {
+    return sendDatabaseError(res, error, 'place delete');
+  }
 });
 
 app.post('/api/assistant', rateLimit(20, 60_000), requireFirebaseUser, async (req, res) => {
@@ -261,8 +298,7 @@ app.post('/api/push/tokens', rateLimit(30, 60_000), requireFirebaseUser, async (
     await registerPushToken(req.firebaseUser.uid, token.trim(), platform);
     res.status(201).json({ ok: true });
   } catch (error) {
-    console.error('Could not save push token.', error);
-    res.status(500).json({ error: 'Could not save the push notification token.' });
+    return sendDatabaseError(res, error, 'push token registration');
   }
 });
 
@@ -275,8 +311,7 @@ app.delete('/api/push/tokens', rateLimit(30, 60_000), requireFirebaseUser, async
     await removePushToken(req.firebaseUser.uid, token.trim());
     res.json({ ok: true });
   } catch (error) {
-    console.error('Could not remove push token.', error);
-    res.status(500).json({ error: 'Could not remove the push notification token.' });
+    return sendDatabaseError(res, error, 'push token removal');
   }
 });
 

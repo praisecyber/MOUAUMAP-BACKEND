@@ -5,11 +5,13 @@
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "seed:places": "node scripts/seed-places.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.21.1",
-    "firebase-admin": "^13.10.0"
+    "firebase-admin": "^13.10.0",
+    "mongodb": "^7.10.0"
   }
 }
