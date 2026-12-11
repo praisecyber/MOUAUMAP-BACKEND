@@ -1,0 +1,4 @@
+node_modules/
+data/places.json
+data/push-tokens.json
+.env
